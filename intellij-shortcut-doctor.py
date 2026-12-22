@@ -28,7 +28,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from typing import Sequence
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 HOME = pathlib.Path.home()
 MOD_SYMBOLS = {"control": "⌃", "option": "⌥", "shift": "⇧", "command": "⌘"}
 MOD_ORDER = ("control", "option", "shift", "command")
@@ -215,9 +215,12 @@ class Conflict:
     binding: Binding
     shortcuts: list[SystemShortcut]
     suggestions: list[Stroke]
+    related: list[Binding] = dataclasses.field(default_factory=list)
 
     @property
     def kind(self) -> str:
+        if self.related:
+            return "intellij"
         if any(s.kind == "system" for s in self.shortcuts):
             return "system"
         if any(s.kind == "service" for s in self.shortcuts):
@@ -668,6 +671,48 @@ def resolve_effective_keymap(
     return bindings, warnings, len(effective), selected
 
 
+def find_internal_conflicts(bindings: list[Binding], occupied_by_os: set[Stroke]) -> list[Conflict]:
+    # Collapse accidental duplicate XML entries for the same action before looking
+    # for genuinely different actions that claim the same shortcut.
+    unique = {(b.action, b.first, b.second): b for b in bindings}
+    related: dict[tuple[str, Stroke, Stroke | None], set[Binding]] = collections.defaultdict(set)
+
+    def connect(left: Binding, right: Binding) -> None:
+        if left.action == right.action:
+            return
+        left_key = (left.action, left.first, left.second)
+        right_key = (right.action, right.first, right.second)
+        related[left_key].add(right)
+        related[right_key].add(left)
+
+    exact: dict[tuple[Stroke, Stroke | None], list[Binding]] = collections.defaultdict(list)
+    by_first: dict[Stroke, list[Binding]] = collections.defaultdict(list)
+    for binding in unique.values():
+        exact[(binding.first, binding.second)].append(binding)
+        by_first[binding.first].append(binding)
+    for group in exact.values():
+        if len({b.action for b in group}) > 1:
+            for index, binding in enumerate(group):
+                for other in group[index + 1:]:
+                    connect(binding, other)
+    # A single-stroke action can also prevent a two-stroke action with the same
+    # first keystroke from being reached. Different second strokes alone are OK.
+    for group in by_first.values():
+        singles = [b for b in group if b.second is None]
+        multistroke = [b for b in group if b.second is not None]
+        for single in singles:
+            for multi in multistroke:
+                connect(single, multi)
+    used = {binding.first for binding in bindings}
+    conflicts = []
+    for (action, first, second), others in related.items():
+        binding = unique[(action, first, second)]
+        ordered_others = sorted(others, key=lambda b: (b.action, b.first.sort_key, b.second.sort_key if b.second else ()))
+        suggestions = suggest_replacements(first, used, occupied_by_os)
+        conflicts.append(Conflict(binding, [], suggestions, ordered_others))
+    return conflicts
+
+
 def find_conflicts(bindings: list[Binding], system: list[SystemShortcut]) -> list[Conflict]:
     by_stroke: dict[Stroke, list[SystemShortcut]] = collections.defaultdict(list)
     for shortcut in system:
@@ -680,7 +725,9 @@ def find_conflicts(bindings: list[Binding], system: list[SystemShortcut]) -> lis
             continue
         suggestions = suggest_replacements(binding.first, used, set(by_stroke))
         conflicts.append(Conflict(binding, shortcuts, suggestions))
-    return sorted(conflicts, key=lambda c: (c.kind != "system", c.binding.first.sort_key, c.binding.action))
+    conflicts.extend(find_internal_conflicts(bindings, set(by_stroke)))
+    category = {"system": 0, "intellij": 1, "service": 2, "menu": 3}
+    return sorted(conflicts, key=lambda c: (category[c.kind], c.binding.first.sort_key, c.binding.action, c.binding.second.sort_key if c.binding.second else ()))
 
 
 def suggest_replacements(original: Stroke, used: set[Stroke], occupied_by_os: set[Stroke]) -> list[Stroke]:
@@ -1040,6 +1087,8 @@ def resolve_interactively(args: argparse.Namespace, data: ScanData, conflicts: l
         print(f"\n{conflict.binding.display()} — {conflict.binding.action_name()} ({conflict.binding.action})")
         for shortcut in conflict.shortcuts:
             print(f"  {shortcut.stroke.display()} — {shortcut.label}")
+        for other_binding in conflict.related:
+            print(f"  Also bound to: {other_binding.action_name()} ({other_binding.action})")
         print("  1. Disable this IntelliJ binding")
         print("  2. Change this IntelliJ binding")
         print("  3. Disable the macOS hotkey")
@@ -1079,6 +1128,7 @@ def markdown_escape(text: str) -> str:
 
 def render_markdown(data: ScanData, conflicts: list[Conflict]) -> str:
     direct = [c for c in conflicts if c.kind == "system"]
+    internal = [c for c in conflicts if c.kind == "intellij"]
     services = [c for c in conflicts if c.kind == "service"]
     menus = [c for c in conflicts if c.kind == "menu"]
     lines = [
@@ -1096,8 +1146,8 @@ def render_markdown(data: ScanData, conflicts: list[Conflict]) -> str:
         "",
         "## Results",
         "",
-        f"**{len(direct)} direct macOS conflict(s), {len(services)} service conflict(s), "
-        f"and {len(menus)} possible menu-override conflict(s).**",
+        f"**{len(direct)} direct macOS conflict(s), {len(internal)} IntelliJ internal conflict(s), "
+        f"{len(services)} service conflict(s), and {len(menus)} possible menu-override conflict(s).**",
         "",
     ]
     if data.applied:
@@ -1110,6 +1160,8 @@ def render_markdown(data: ScanData, conflicts: list[Conflict]) -> str:
     sections = [
         ("Direct macOS conflicts", direct,
          "macOS can consume these keystrokes before IntelliJ receives them. For a two-stroke IntelliJ shortcut, the conflict is with its first stroke."),
+        ("IntelliJ internal conflicts", internal,
+         "Different IntelliJ actions claim the same complete shortcut, or a single-stroke action shares the first stroke of a multi-stroke action. These are often intentional because actions can have different editor contexts; review them before changing anything."),
         ("macOS Services conflicts", services,
          "Services are contextual. These can intercept the listed keystroke when the service is available."),
         ("Possible menu-override conflicts", menus,
@@ -1119,13 +1171,19 @@ def render_markdown(data: ScanData, conflicts: list[Conflict]) -> str:
         if not items:
             continue
         lines.extend([f"## {title}", "", explanation, ""])
-        lines.append("| IntelliJ shortcut | IntelliJ action (action ID) | Conflicting macOS shortcut(s) | Suggested free IntelliJ replacement |")
+        other_heading = "Other IntelliJ action(s)" if title == "IntelliJ internal conflicts" else "Conflicting macOS shortcut(s)"
+        lines.append(f"| IntelliJ shortcut | IntelliJ action (action ID) | {other_heading} | Suggested free IntelliJ replacement |")
         lines.append("|---|---|---|---|")
         for conflict in items:
             binding = conflict.binding
-            systems = "<br>".join(
-                f"{markdown_escape(s.label)} — {markdown_escape(s.source)}" for s in conflict.shortcuts
-            )
+            if conflict.kind == "intellij":
+                systems = "<br>".join(
+                    f"{markdown_escape(other.action_name())} (`{other.action}`) — {other.display()}" for other in conflict.related
+                )
+            else:
+                systems = "<br>".join(
+                    f"{markdown_escape(s.label)} — {markdown_escape(s.source)}" for s in conflict.shortcuts
+                )
             suggestions = ", ".join(f"`{s.display()}` (`{s.idea()}`)" for s in conflict.suggestions) or "Choose manually"
             lines.append(
                 f"| **{binding.display()}** | {markdown_escape(binding.action_name())}<br>`{binding.action}` "
@@ -1152,6 +1210,7 @@ def render_markdown(data: ScanData, conflicts: list[Conflict]) -> str:
         "",
         "- Reads enabled `AppleSymbolicHotKeys`, reserved macOS shortcuts, Services, and global/IntelliJ menu-key overrides.",
         "- Resolves custom keymaps through their parent chain. An action in a child keymap replaces the inherited action, including explicit removals.",
+        "- Lists duplicate IntelliJ action bindings and single-vs-multi-stroke prefix collisions. These are context-dependent and may be intentional.",
         "- Third-party tools such as Karabiner-Elements, BetterTouchTool, Raycast, Alfred, and window managers are not inspected. Their runtime hooks can create additional conflicts.",
         "- Dynamic/plugin action inheritance and shortcuts registered only at runtime may not appear in keymap XML.",
         "- Matching letter and punctuation key codes assumes a US ANSI keyboard layout. Function and navigation keys are layout-independent.",
@@ -1176,6 +1235,12 @@ def conflict_to_dict(conflict: Conflict) -> dict:
                   for shortcut in conflict.shortcuts],
         "suggestions": [{"display": stroke.display(), "first_keystroke": stroke.idea()}
                         for stroke in conflict.suggestions],
+        "related_intellij": [{
+            "action_id": binding.action,
+            "action_name": binding.action_name(),
+            "shortcut": binding.display(),
+            "defined_in_keymap": binding.keymap,
+        } for binding in conflict.related],
     }
 
 
@@ -1189,6 +1254,7 @@ def write_json(path: pathlib.Path, data: ScanData, conflicts: list[Conflict]) ->
         "configured_action_count": data.action_count,
         "conflict_count": len(conflicts),
         "direct_conflict_count": sum(c.kind == "system" for c in conflicts),
+        "intellij_internal_conflict_count": sum(c.kind == "intellij" for c in conflicts),
         "warnings": list(dict.fromkeys(data.warnings)),
         "applied_changes": data.applied,
         "conflicts": [conflict_to_dict(c) for c in conflicts],
@@ -1205,14 +1271,15 @@ def write_json(path: pathlib.Path, data: ScanData, conflicts: list[Conflict]) ->
 
 def print_terminal(data: ScanData, conflicts: list[Conflict], report: pathlib.Path | None) -> None:
     direct = [c for c in conflicts if c.kind == "system"]
-    other = [c for c in conflicts if c.kind != "system"]
+    internal = [c for c in conflicts if c.kind == "intellij"]
+    other = [c for c in conflicts if c.kind not in {"system", "intellij"}]
     print("\nIntelliJ Shortcut Doctor")
     print("========================")
     print(f"Keymap:   {data.keymap_name}")
     print(f"Config:   {data.config or 'not found'}")
     print(f"App:      {data.app or 'not found'}")
     print(f"Bindings: {len(data.bindings)} effective IntelliJ keyboard shortcuts")
-    print(f"Result:   {len(direct)} direct macOS conflict(s); {len(other)} service/menu possibility(ies)")
+    print(f"Result:   {len(direct)} direct macOS; {len(internal)} IntelliJ internal; {len(other)} service/menu possibility(ies)")
     if conflicts:
         for index, conflict in enumerate(conflicts, 1):
             binding = conflict.binding
@@ -1221,6 +1288,8 @@ def print_terminal(data: ScanData, conflicts: list[Conflict], report: pathlib.Pa
             for shortcut in conflict.shortcuts:
                 print(f"   macOS: {shortcut.stroke.display()} — {shortcut.label}")
                 print(f"          {shortcut.source}")
+            for other_binding in conflict.related:
+                print(f"   IntelliJ: {other_binding.display()} — {other_binding.action_name()} ({other_binding.action})")
             if conflict.suggestions:
                 print("   Try in IntelliJ: " + " or ".join(
                     f"{s.display()} [{s.idea()}]" for s in conflict.suggestions
@@ -1288,6 +1357,7 @@ class LocalUIState:
             plan = []
             seen_ids: set[str] = set()
             seen_mac_hotkeys: set[str] = set()
+            seen_idea_bindings: set[tuple[str, Stroke, Stroke | None]] = set()
             planned_replacements: set[Stroke] = set()
             for operation in operations:
                 if not isinstance(operation, dict):
@@ -1318,6 +1388,11 @@ class LocalUIState:
                     if seen_mac_hotkeys & identifiers:
                         raise ScanError("Multiple selected rows target the same macOS hotkey. Resolve that hotkey on one row only.")
                     seen_mac_hotkeys.update(identifiers)
+                else:
+                    target = (conflict.binding.action, conflict.binding.first, conflict.binding.second)
+                    if target in seen_idea_bindings:
+                        raise ScanError(f"{conflict.binding.action_name()} is selected more than once. Keep one IntelliJ-side operation for that binding.")
+                    seen_idea_bindings.add(target)
                 plan.append((conflict, action, replacement))
             if any(not action.startswith("mac-") for _, action, _ in plan) and intellij_is_running():
                 raise ScanError("Quit IntelliJ IDEA before applying IntelliJ-side changes, then select Rescan and apply again.")
@@ -1608,6 +1683,7 @@ p { margin: 0; }
   letter-spacing: .06em;
 }
 .badge.system { color: var(--bad); border-color: oklch(0.82 0.07 25); }
+.badge.intellij { color: var(--warn); border-color: oklch(0.82 0.07 65); }
 .action-name { margin-top: 4px; font-weight: 600; }
 .action-id, .mac-line, .field-label, .hint {
   font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
@@ -1701,7 +1777,7 @@ dialog::backdrop { background: oklch(0.2 0.02 260 / .45); }
   <div class="header-inner">
     <div>
       <h1>Shortcut Doctor</h1>
-      <p class="subtitle">IntelliJ IDEA ↔ macOS conflict resolver</p>
+      <p class="subtitle">IntelliJ &amp; macOS shortcut conflict resolver</p>
     </div>
     <div class="local-status">Local session · nothing changes until Apply</div>
   </div>
@@ -1715,6 +1791,7 @@ dialog::backdrop { background: oklch(0.2 0.02 260 / .45); }
       <div class="filters" role="group" aria-label="Filter conflicts">
         <button class="filter active" data-filter="all">All</button>
         <button class="filter" data-filter="system">Direct</button>
+        <button class="filter" data-filter="intellij">IntelliJ</button>
         <button class="filter" data-filter="service">Services</button>
         <button class="filter" data-filter="menu">Menu overrides</button>
       </div>
@@ -1787,7 +1864,8 @@ function visibleConflicts() {
     if (state.filter !== 'all' && c.type !== state.filter) return false;
     if (!query) return true;
     const text = [c.intellij.action_id, c.intellij.action_name, c.intellij.shortcut,
-      ...c.macos.flatMap(m => [m.label, m.display, m.source])].join(' ').toLowerCase();
+      ...c.macos.flatMap(m => [m.label, m.display, m.source]),
+      ...(c.related_intellij || []).flatMap(b => [b.action_id, b.action_name, b.shortcut])].join(' ').toLowerCase();
     return text.includes(query);
   });
 }
@@ -1806,7 +1884,9 @@ function rowHTML(c) {
   const action = state.actions.get(c.id) || '';
   const changing = action.endsWith('-change');
   const suggestions = c.suggestions.map(s => `<button class="suggestion" data-id="${c.id}" data-value="${esc(s.first_keystroke)}" title="Use ${esc(s.first_keystroke)}">${esc(s.display)}</button>`).join('');
-  const macos = c.macos.map(m => `<p class="mac-line"><strong>${esc(m.display)}</strong> ${esc(m.label)}<br>${esc(m.source)}</p>`).join('');
+  const macos = c.type === 'intellij'
+    ? `<p class="mac-line">Also claimed by (context-dependent):</p>` + (c.related_intellij || []).map(b => `<p class="mac-line"><strong>${esc(b.shortcut)}</strong> ${esc(b.action_name)}<br>${esc(b.action_id)} · ${esc(b.defined_in_keymap)}</p>`).join('')
+    : c.macos.map(m => `<p class="mac-line"><strong>${esc(m.display)}</strong> ${esc(m.label)}<br>${esc(m.source)}</p>`).join('');
   return `<article class="conflict-row${selected ? ' selected' : ''}" data-row="${c.id}">
     <label class="check-wrap"><input class="row-check" type="checkbox" data-id="${c.id}" ${selected ? 'checked' : ''} aria-label="Select ${esc(c.intellij.action_name)}"></label>
     <div class="row-main">
@@ -1839,7 +1919,7 @@ function render() {
     const filter = button.dataset.filter;
     const count = filter === 'all' ? state.conflicts.length : state.conflicts.filter(c => c.type === filter).length;
     button.classList.toggle('active', filter === state.filter);
-    const labels = {all: 'All', system: 'Direct', service: 'Services', menu: 'Menu overrides'};
+    const labels = {all: 'All', system: 'Direct', intellij: 'IntelliJ', service: 'Services', menu: 'Menu overrides'};
     button.textContent = `${labels[filter]} ${count}`;
   });
   if (!visible.length) {
